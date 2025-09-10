@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Infinimap (FastAPI)</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <style>
+      html, body, #map { height: 100%; margin: 0; }
+      #map { background: #f0f0f0; }
+      .panel { position: absolute; top: 10px; left: 10px; background: #fff; padding: 8px 10px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); font-family: system-ui; z-index: 1000; }
+      .panel input { width: 240px; }
+      .tooltip { font-size: 12px; color: #666; margin-top: 4px; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div class="panel">
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+        <div><strong>Map</strong></div>
+        <select id="mapSelect"></select>
+        <button id="newMapBtn" title="Create new map">New</button>
+      </div>
+      <div><strong>Prompt</strong></div>
+      <input id="prompt" type="text" placeholder="Describe the tile..." />
+      <button id="claimBtn">Generate</button>
+      <div class="tooltip">Click anywhere to generate. Isolated empty tiles need a prompt; others blend automatically. Drag to pan.</div>
+      <div id="pos" class="tooltip"></div>
+    </div>
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script>
+      const ZMAX = 8;
+      const FIXED_ZOOM = ZMAX; // single flat grid, no zooming
+      const map = L.map('map', {
+        crs: L.CRS.Simple,
+        zoomControl: false,
+        scrollWheelZoom: false,
+        doubleClickZoom: false,
+        boxZoom: false,
+        touchZoom: false,
+        keyboard: false,
+        dragging: true,
+        minZoom: FIXED_ZOOM,
+        maxZoom: FIXED_ZOOM,
+        zoom: FIXED_ZOOM,
+      });
+      const world = (1 << ZMAX) * 256;
+      const sw = map.unproject([0, world], ZMAX);
+      const ne = map.unproject([world, 0], ZMAX);
+      const bounds = new L.LatLngBounds(sw, ne);
+      map.setMaxBounds(bounds);
+      // Fit to full world at fixed zoom (constrained by min/max zoom)
+      map.fitBounds(bounds, { animate: false });
+      // Center the view on the middle of the world at the fixed zoom level
+      const center = map.unproject([world / 2, world / 2], ZMAX);
+      map.setView(center, FIXED_ZOOM);
+      // Ensure Leaflet computes layout after the page finishes loading
+      window.addEventListener('load', () => {
+        setTimeout(() => map.invalidateSize(), 0);
+        console.log('Map initialized at', map.getCenter(), 'zoom', map.getZoom());
+      });
+
+      let currentMapId = localStorage.getItem('mapId') || 'default';
+      function tilesUrlFor(mapId) { return `/py/api/tiles/${mapId}/{z}/{x}/{y}?v=${Date.now()}`; }
+      const layer = L.tileLayer(tilesUrlFor(currentMapId), {
+        tileSize: 256,
+        minZoom: FIXED_ZOOM,
+        maxZoom: FIXED_ZOOM,
+        noWrap: true,
+        updateWhenIdle: false,
+        updateWhenZooming: false,
+        errorTileUrl: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="100%" height="100%" fill="%23ddd"/></svg>'
+      });
+      layer.addTo(map);
+      layer.on('tileerror', (e) => { console.error('Tile error', e.coords); });
+      layer.on('tileloadstart', (e) => { /* console.debug('Tile load', e.coords); */ });
+      layer.on('load', () => { console.log('Tiles loaded / refreshed'); });
+
+      let lastTile = null;
+      async function claimAt(x, y, prompt) {
+        const res = await fetch(`/py/api/claim/${currentMapId}/${ZMAX}/${x}/${y}`, {
+          method: 'POST',
+          headers: { 'Content-Type':'application/json' },
+          body: JSON.stringify({ prompt })
+        });
+        if (!res.ok) {
+          const j = await res.json().catch(()=>({}));
+          if (j && j.error === 'PROMPT_REQUIRED_EMPTY') {
+            alert('Enter a prompt for an isolated empty tile.');
+            return;
+          }
+          alert('Failed to enqueue: ' + (j.error || res.status));
+          return;
+        }
+        let attempts = 0;
+        const check = async () => {
+          const meta = await fetch(`/py/api/meta/${currentMapId}/${ZMAX}/${x}/${y}`).then(r => r.json());
+          if (meta.status === 'READY') {
+            const ts = Date.now();
+            layer.setUrl(`/py/api/tiles/${currentMapId}/{z}/{x}/{y}?v=${ts}`);
+          } else if (attempts++ < 30) {
+            setTimeout(check, 1000);
+          }
+        };
+        setTimeout(check, 1000);
+      }
+
+      map.on('click', async (e) => {
+        // Click anywhere: let the server decide if a prompt is required (isolated empty tiles)
+        const p = map.project(e.latlng, FIXED_ZOOM);
+        const x = Math.floor(p.x / 256);
+        const y = Math.floor(p.y / 256);
+        lastTile = { x, y };
+        document.getElementById('pos').textContent = `Tile: ${x}, ${y}`;
+        const prompt = document.getElementById('prompt').value.trim();
+        await claimAt(x, y, prompt);
+      });
+
+      document.getElementById('claimBtn').addEventListener('click', async () => {
+        const prompt = document.getElementById('prompt').value.trim();
+        if (!lastTile) return alert('Click a tile');
+        await claimAt(lastTile.x, lastTile.y, prompt);
+      });
+
+      // Map selector logic
+      async function refreshMaps() {
+        try {
+          const data = await fetch('/py/api/maps').then(r => r.json());
+          const sel = document.getElementById('mapSelect');
+          sel.innerHTML = '';
+          (data.maps || ['default']).forEach(id => {
+            const opt = document.createElement('option');
+            opt.value = id; opt.textContent = id;
+            if (id === currentMapId) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        } catch (e) { console.warn('Failed to load maps', e); }
+      }
+      document.getElementById('mapSelect').addEventListener('change', (e) => {
+        currentMapId = e.target.value || 'default';
+        localStorage.setItem('mapId', currentMapId);
+        layer.setUrl(tilesUrlFor(currentMapId));
+      });
+      document.getElementById('newMapBtn').addEventListener('click', async () => {
+        const id = prompt('New map id (letters, numbers, dashes, underscores)');
+        if (!id) return;
+        try {
+          const res = await fetch('/py/api/maps', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
+          if (!res.ok) { const t = await res.text(); alert('Failed to create map: ' + t); return; }
+          currentMapId = id; localStorage.setItem('mapId', currentMapId);
+          await refreshMaps();
+          layer.setUrl(tilesUrlFor(currentMapId));
+        } catch (e) { alert('Failed to create map'); }
+      });
+
+      // Initial load
+      refreshMaps();
+    </script>
+  </body>
+</html>
