@@ -11,10 +11,11 @@ from PIL import Image, ImageDraw
 from pathlib import Path
 
 from .coords import TILE, ZMAX, parent_of
-from .storage import read_tile_file_map, write_tile_file_map
+from .storage import read_tile_file_map, write_tile_file_map, download_dir_for_map, upload_dir_for_map
 from .db import upsert_tile_map, update_tile_map, get_tile_map
 from .hashing import blake2s_hex, hash_tile_payload
 from .parent_tiles import generate_parent_tile_map
+from .sql import get_next_sequence
 
  
 
@@ -56,16 +57,27 @@ def _compose_grid_with_neighbors(neis: List[Tuple[NeighborDir, Optional[bytes]]]
     return grid
 
 def _debug_dirs() -> Tuple[Path, Path]:
-    """Return (debug_dir, test_dir), creating them if needed."""
+    """Return (debug_dir, test_dir_base).
+    Only ensure .debug exists; do not create a test directory anymore.
+    """
     root = Path(os.environ.get("INFINIMAP_ROOT") or Path(__file__).resolve().parents[1])
     debug_dir = root / ".debug"
     test_dir = root / "test"
     try:
         debug_dir.mkdir(parents=True, exist_ok=True)
-        test_dir.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
     return debug_dir, test_dir
+
+
+def _test_dir_for(map_id: str) -> Path:
+    root = Path(os.environ.get("INFINIMAP_ROOT") or Path(__file__).resolve().parents[1])
+    td = root / "test" / map_id
+    try:
+        td.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return td
 
 
 def _full_prompt(style_name: str, user_prompt: str) -> str:
@@ -102,10 +114,10 @@ async def _fal_generate_edit(grid_png: bytes, prompt: str) -> Optional[bytes]:
                     url_text = (await up_resp.aread()).decode(errors="ignore").strip()
                     if url_text.startswith("http"):
                         print(f"[upload] public grid url: {url_text}")
-                        # Save url to test/ for diagnostics
+                        # Optionally record to .debug
                         try:
-                            _, test_dir = _debug_dirs()
-                            (test_dir / f"public-upload-url-{int(time.time())}.txt").write_text(url_text)
+                            debug_dir, _ = _debug_dirs()
+                            (debug_dir / f"public-upload-url-{int(time.time())}.txt").write_text(url_text)
                         except Exception:
                             pass
                         return url_text
@@ -154,8 +166,8 @@ async def _fal_generate_edit(grid_png: bytes, prompt: str) -> Optional[bytes]:
             if not ok:
                 # Save error body to test/ for diagnostics
                 try:
-                    _, test_dir = _debug_dirs()
-                    (test_dir / f"fal-error-{shape_name}-{int(time.time())}.txt").write_text(
+                    debug_dir, _ = _debug_dirs()
+                    (debug_dir / f"fal-error-{shape_name}-{int(time.time())}.txt").write_text(
                         f"status={resp.status_code}\nbody=\n{resp.text[:2000]}\n")
                 except Exception:
                     pass
@@ -210,7 +222,7 @@ def _stub_generate_center(prompt: str, seed_hex: str, neighbors: List[Tuple[Neig
         if d == "E":
             draw.line([(TILE - 1, 0), (TILE - 1, TILE)], fill=(255, 255, 255, 255), width=1)
     out = BytesIO()
-    img.save(out, format="WEBP", quality=90)
+    img.save(out, format="PNG", optimize=True)
     return out.getvalue()
 
 
@@ -227,23 +239,7 @@ async def generate_tile_preview(map_id: str, z: int, x: int, y: int, prompt: str
     png_data = buf.getvalue()
     full_prompt = _full_prompt(style_name, prompt)
 
-    # Debug: save grid to .debug and also to test/ as the exact uploaded image
-    try:
-        debug_dir, test_dir = _debug_dirs()
-        (debug_dir / f"debug-grid-{seed_hex}.png").write_bytes(png_data)
-        (test_dir / f"upload-preview-z{z}-x{x}-y{y}-{seed_hex}.png").write_bytes(png_data)
-        # Save prompt snapshot
-        (test_dir / f"upload-preview-z{z}-x{x}-y{y}-{seed_hex}.txt").write_text(
-            json.dumps({
-                "z": z, "x": x, "y": y,
-                "style": style_name,
-                "prompt": full_prompt,
-                "neighborsWithContent": [d for d, b in neis if b is not None],
-                "ts": time.time(),
-            }, indent=2)
-        )
-    except Exception as e:
-        print(f"[debug] failed to save preview upload artifacts: {e}")
+    # Do not persist preview artifacts to disk
 
     result = await _fal_generate_edit(png_data, full_prompt)
     if not result:
@@ -255,12 +251,7 @@ async def generate_tile_preview(map_id: str, z: int, x: int, y: int, prompt: str
         return out.getvalue()
     # Ensure 768×768 webp (resize if needed like TS), and save debug/test response
     with Image.open(BytesIO(result)).convert("RGBA") as im:
-        try:
-            debug_dir, test_dir = _debug_dirs()
-            (debug_dir / f"debug-response-{seed_hex}.png").write_bytes(result)
-            (test_dir / f"response-preview-z{z}-x{x}-y{y}-{seed_hex}.png").write_bytes(result)
-        except Exception as e:
-            print(f"[debug] failed to save preview response: {e}")
+        # Do not persist preview response to disk
         if im.size != (TILE * 3, TILE * 3):
             im = im.resize((TILE * 3, TILE * 3))
         out = BytesIO()
@@ -285,64 +276,50 @@ async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str) -> dic
     png_grid = b.getvalue()
     # TS-style prompt over full 3x3 context
     full_prompt = _full_prompt(style_name, prompt)
-    # Debug: save grid (uploaded image) and metadata to both .debug and test/
+    # Save artifacts: upload → .upload/<map_id>/, download → .download/<map_id>/, both prefixed
+    seq = get_next_sequence(map_id)
+    up_dir = upload_dir_for_map(map_id)
+    down_dir = download_dir_for_map(map_id)
     try:
-        debug_dir, test_dir = _debug_dirs()
-        (debug_dir / f"debug-grid-{seed_hex}.png").write_bytes(png_grid)
-        (test_dir / f"upload-z{z}-x{x}-y{y}-{seed_hex}.png").write_bytes(png_grid)
-        (test_dir / f"upload-z{z}-x{x}-y{y}-{seed_hex}.txt").write_text(
-            json.dumps({
-                "z": z, "x": x, "y": y,
-                "style": style_name,
-                "prompt": full_prompt,
-                "neighborsWithContent": has_dirs,
-                "payloadKB": len(png_grid)//1024,
-                "ts": time.time(),
-            }, indent=2)
-        )
+        (up_dir / f"{seq:06d}-upload-z{z}-x{x}-y{y}.png").write_bytes(png_grid)
     except Exception as e:
-        print(f"[debug] failed to save upload artifacts: {e}")
+        print(f"[artifacts] failed to save upload grid: {e}")
     result = await _fal_generate_edit(png_grid, full_prompt)
     tile_bytes: bytes
     if result:
-        with Image.open(BytesIO(result)).convert("RGBA") as im:
-            # Debug: save raw response
-            try:
-                debug_dir, test_dir = _debug_dirs()
-                (debug_dir / f"debug-response-{seed_hex}.png").write_bytes(result)
-                (test_dir / f"response-z{z}-x{x}-y{y}-{seed_hex}.png").write_bytes(result)
-            except Exception as e:
-                print(f"[debug] failed to save response: {e}")
-            grid_w, grid_h = im.size
-            grid_size = TILE * 3
-            if (grid_w, grid_h) != (grid_size, grid_size) and grid_w and grid_h:
-                scale = grid_w / float(grid_size)
-                left = int(TILE * scale)
-                top = int(TILE * scale)
-                width = int(TILE * scale)
-                height = int(TILE * scale)
-                print(f"[gen] non-std response {grid_w}x{grid_h}, scale={scale:.2f}, crop=({left},{top},{width},{height})")
-                extract = im.crop((left, top, left + width, top + height))
-            else:
-                extract = im.crop((TILE, TILE, TILE * 2, TILE * 2))
-            crop = extract.resize((TILE, TILE), Image.LANCZOS)
-            outb = BytesIO()
-            crop.save(outb, format="WEBP", quality=90)
-            tile_bytes = outb.getvalue()
-            try:
-                # Save final center tile for debugging
-                debug_dir, test_dir = _debug_dirs()
-                (test_dir / f"center-z{z}-x{x}-y{y}-{seed_hex}.webp").write_bytes(tile_bytes)
-            except Exception as e:
-                print(f"[debug] failed to save center tile: {e}")
+        # Save exact downloaded composite with original format extension
+        try:
+            im_probe = Image.open(BytesIO(result))
+            fmt = (im_probe.format or "png").upper()
+            ext = "png" if fmt == "PNG" else ("webp" if fmt == "WEBP" else ("jpg" if fmt in ("JPEG", "JPG") else fmt.lower()))
+        except Exception:
+            im_probe = None
+            ext = "png"
+        try:
+            (down_dir / f"{seq:06d}-download-z{z}-x{x}-y{y}.{ext}").write_bytes(result)
+        except Exception as e:
+            print(f"[artifacts] failed to save download composite: {e}")
+        # Use the image for splicing
+        if im_probe is None:
+            im = Image.open(BytesIO(result)).convert("RGBA")
+        else:
+            im = im_probe.convert("RGBA")
+        grid_w, grid_h = im.size
+        # precise thirds using integer partition to avoid gaps/overlaps
+        left = (grid_w * 1) // 3
+        top = (grid_h * 1) // 3
+        right = (grid_w * 2) // 3
+        bottom = (grid_h * 2) // 3
+        extract = im.crop((left, top, right, bottom))
+        crop = extract.resize((TILE, TILE), Image.LANCZOS)
+        outb = BytesIO()
+        crop.save(outb, format="PNG", optimize=True)
+        tile_bytes = outb.getvalue()
+        # Do not save final tile into .download; it goes only to .tiles/
     else:
         # minimal fallback to keep pipeline alive if API fails
         tile_bytes = _stub_generate_center(prompt, seed_hex, neis)
-        try:
-            debug_dir, test_dir = _debug_dirs()
-            (test_dir / f"center-stub-z{z}-x{x}-y{y}-{seed_hex}.webp").write_bytes(tile_bytes)
-        except Exception as e:
-            print(f"[debug] failed to save stub tile: {e}")
+        # no test/ stub save; only uploaded image is saved in test/
 
     # Persist: write center tile and also fill empty neighbors from the same 3x3 response
     updated_coords = []
@@ -359,8 +336,6 @@ async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str) -> dic
         try:
             with Image.open(BytesIO(result)).convert("RGBA") as imgrid:
                 grid_w, grid_h = imgrid.size
-                grid_size = TILE * 3
-                scale = grid_w / float(grid_size) if grid_w and grid_h else 1.0
                 for dy in range(3):
                     for dx in range(3):
                         tx, ty = x + dx - 1, y + dy - 1
@@ -369,26 +344,22 @@ async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str) -> dic
                         exists = read_tile_file_map(map_id, z, tx, ty)
                         if exists:
                             continue
-                        # extract
-                        if (grid_w, grid_h) != (grid_size, grid_size):
-                            left = int(dx * TILE * scale)
-                            top = int(dy * TILE * scale)
-                            right = int((dx + 1) * TILE * scale)
-                            bottom = int((dy + 1) * TILE * scale)
-                            cell = imgrid.crop((left, top, right, bottom))
-                        else:
-                            cell = imgrid.crop((dx * TILE, dy * TILE, (dx + 1) * TILE, (dy + 1) * TILE))
+                        left = (grid_w * dx) // 3
+                        top = (grid_h * dy) // 3
+                        right = (grid_w * (dx + 1)) // 3
+                        bottom = (grid_h * (dy + 1)) // 3
+                        cell = imgrid.crop((left, top, right, bottom))
                         cell = cell.resize((TILE, TILE), Image.LANCZOS)
                         outb = BytesIO()
-                        cell.save(outb, format="WEBP", quality=90)
+                        cell.save(outb, format="PNG", optimize=True)
                         data = outb.getvalue()
                         write_tile_file_map(map_id, z, tx, ty, data)
                         # meta
                         t_hash = blake2s_hex(data)[:16]
                         t_rec = get_tile_map(map_id, z, tx, ty)
                         t_ver = (t_rec.contentVer or 0) + 1 if t_rec else 1
-                        t_h = hash_tile_payload(algorithmVersion=1, contentVer=t_ver, bytesHash=t_hash, seed=seed_hex)
-                        upsert_tile_map(map_id, z, tx, ty, {"status": "READY", "hash": t_h, "contentVer": t_ver, "seed": seed_hex})
+                        t_h = hash_tile_payload(algorithmVersion=1, contentVer=t_ver, bytesHash=t_hash, seed="neighbor-fill-" + seed_hex)
+                        upsert_tile_map(map_id, z, tx, ty, {"status": "READY", "hash": t_h, "contentVer": t_ver, "seed": "neighbor-fill-" + seed_hex})
                         updated_coords.append((tx, ty))
         except Exception as e:
             print(f"[gen] neighbor fill failed: {e}")

@@ -23,10 +23,14 @@ from lib.hashing import blake2s_hex
 from lib.generator import generate_tile, generate_tile_preview
 from lib.parent_tiles import generate_parent_tile_map, generate_all_parent_tiles_map
 from lib.queue import enqueue
+from lib.sql import init_db, ensure_map
 
 # Default tile path: allow env override, else resolve relative to the project root.
 # main.py is at project_root/main.py, so parent is the root.
 DEFAULT_TILE_PATH = os.environ.get("DEFAULT_TILE_PATH") or str((Path(__file__).resolve().parent / "public" / "default-tile.webp"))
+
+# Initialize DB
+init_db()
 
 app = FastAPI(title="Infinimap FastAPI")
 
@@ -54,6 +58,7 @@ async def create_map_api(req: Request):
     if any(ch in map_id for ch in "/\\:*"):
         raise HTTPException(status_code=400, detail="Invalid map id")
     ensure_map_dirs(map_id)
+    ensure_map(map_id)
     return {"ok": True, "id": map_id, "maps": list_maps()}
 
 
@@ -74,7 +79,7 @@ def get_tile_image_map(map_id: str, z: int, x: int, y: int):
             draw = ImageDraw.Draw(im)
             draw.rectangle([0, 0, TILE - 1, TILE - 1], outline=(0, 0, 0, 255), width=1)
             out = BytesIO()
-            im.save(out, format="WEBP")
+            im.save(out, format="PNG", optimize=True)
             body = out.getvalue()
         except Exception:
             # very last resort
@@ -82,15 +87,15 @@ def get_tile_image_map(map_id: str, z: int, x: int, y: int):
             draw = ImageDraw.Draw(img)
             draw.rectangle([0, 0, TILE - 1, TILE - 1], outline=(0, 0, 0, 255), width=1)
             out = BytesIO()
-            img.save(out, format="WEBP")
+            img.save(out, format="PNG", optimize=True)
             body = out.getvalue()
     etag = '"' + blake2s_hex(body)[:16] + '"'
     headers = {
-        "Content-Type": "image/webp",
+        "Content-Type": "image/png",
         "Cache-Control": "public, max-age=31536000, immutable",
         "ETag": etag,
     }
-    return Response(content=body, media_type="image/webp", headers=headers)
+    return Response(content=body, media_type="image/png", headers=headers)
 
 
 # Backward-compat: default map
@@ -340,11 +345,11 @@ async def confirm_edit_map(map_id: str, z: int, x: int, y: int, req: Request):
                         comp = bg.copy()
                         comp.paste(gen_tile, (0,0), tile_mask)
                         outb = BytesIO()
-                        comp.save(outb, format="WEBP", quality=90)
+                        comp.save(outb, format="PNG", optimize=True)
                         write_tile_file_map(map_id, z, tileX, tileY, outb.getvalue())
                 else:
                     outb = BytesIO()
-                    gen_tile.save(outb, format="WEBP", quality=90)
+                    gen_tile.save(outb, format="PNG", optimize=True)
                     write_tile_file_map(map_id, z, tileX, tileY, outb.getvalue())
                 updated.append((tileX, tileY))
 

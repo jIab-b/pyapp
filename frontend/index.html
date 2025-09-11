@@ -115,14 +115,56 @@
       }
 
       map.on('click', async (e) => {
-        // Click anywhere: let the server decide if a prompt is required (isolated empty tiles)
+        // On click, show choices based on tile status and neighbor count
         const p = map.project(e.latlng, FIXED_ZOOM);
         const x = Math.floor(p.x / 256);
         const y = Math.floor(p.y / 256);
         lastTile = { x, y };
         document.getElementById('pos').textContent = `Tile: ${x}, ${y}`;
-        const prompt = document.getElementById('prompt').value.trim();
-        await claimAt(x, y, prompt);
+
+        try {
+          const meta = await fetch(`/py/api/meta/${currentMapId}/${ZMAX}/${x}/${y}`).then(r => r.json());
+          // Check orthogonal neighbors
+          const neighCoords = [
+            {dx:0,dy:-1},{dx:0,dy:1},{dx:1,dy:0},{dx:-1,dy:0}
+          ];
+          const neighMetas = await Promise.all(neighCoords.map(c => fetch(`/py/api/meta/${currentMapId}/${ZMAX}/${x+c.dx}/${y+c.dy}`).then(r=>r.json()).catch(()=>({status:'EMPTY'}))));
+          const neighborCount = neighMetas.filter(m => m && m.status && m.status !== 'EMPTY').length;
+
+          if (!meta || !meta.status || meta.status === 'EMPTY') {
+            // Empty tile -> demand a prompt if no neighbors
+            let promptVal = document.getElementById('prompt').value.trim();
+            if (!promptVal && neighborCount === 0) {
+              promptVal = window.prompt('No neighbors exist. Enter a prompt to generate this isolated tile:') || '';
+            }
+            if (!promptVal && neighborCount === 0) { return; }
+            await claimAt(x, y, promptVal || '');
+          } else {
+            // Non-empty tile
+            if (neighborCount > 0) {
+              const neighborsOnly = window.confirm('Regenerate using neighbors only?\nPress OK for neighbors-only, Cancel to add a prompt.');
+              if (neighborsOnly) {
+                await claimAt(x, y, '');
+              } else {
+                let promptVal = document.getElementById('prompt').value.trim();
+                if (!promptVal) {
+                  promptVal = window.prompt('Optional prompt to guide regeneration:') || '';
+                }
+                await claimAt(x, y, promptVal);
+              }
+            } else {
+              // No neighbors → require a prompt
+              let promptVal = document.getElementById('prompt').value.trim();
+              if (!promptVal) {
+                promptVal = window.prompt('No neighbors exist. Enter a prompt to regenerate this tile:') || '';
+              }
+              if (!promptVal) { return; }
+              await claimAt(x, y, promptVal);
+            }
+          }
+        } catch (err) {
+          console.error('Failed to fetch meta or claim tile', err);
+        }
       });
 
       document.getElementById('claimBtn').addEventListener('click', async () => {

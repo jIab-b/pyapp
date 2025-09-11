@@ -1,16 +1,9 @@
 from __future__ import annotations
-import json
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from pathlib import Path
 from typing import Optional, List, Dict
 
-from .storage import meta_path_map
-
-
-def meta_path(z: int, x: int, y: int) -> Path:
-    """Backward-compatible default map meta path."""
-    return meta_path_map("default", z, x, y)
+from .sql import get_conn, ensure_map
 
 
 @dataclass
@@ -31,37 +24,87 @@ def now_iso() -> str:
 
 
 def get_tile_map(map_id: str, z: int, x: int, y: int) -> Optional[TileRecord]:
-    p = meta_path_map(map_id, z, x, y)
-    try:
-        data = json.loads(p.read_text())
-        return TileRecord(**data)
-    except FileNotFoundError:
-        return None
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT map_id, z, x, y, status, seed, hash, content_ver, created_at, updated_at FROM tiles WHERE map_id=? AND z=? AND x=? AND y=?",
+            (map_id, z, x, y),
+        ).fetchone()
+        if not row:
+            return None
+        return TileRecord(
+            z=row["z"], x=row["x"], y=row["y"], status=row["status"], seed=row["seed"], hash=row["hash"],
+            contentVer=row["content_ver"], createdAt=row["created_at"], updatedAt=row["updated_at"],
+        )
 
 
 def upsert_tile_map(map_id: str, z: int, x: int, y: int, patch: Dict) -> TileRecord:
+    ensure_map(map_id)
     cur = get_tile_map(map_id, z, x, y)
     base = TileRecord(z=z, x=x, y=y, status=(cur.status if cur else "EMPTY")) if cur else TileRecord(z, x, y, "EMPTY")
     merged = {**asdict(base), **patch}
-    # Defaults and timestamps
-    merged.setdefault("contentVer", (cur.contentVer if cur else 1))
-    merged.setdefault("createdAt", (cur.createdAt if cur else now_iso()))
+    # Defaults and timestamps (be careful: setdefault won't override None)
+    if merged.get("contentVer") is None:
+        merged["contentVer"] = (cur.contentVer if cur else 1)
+    if not merged.get("createdAt"):
+        merged["createdAt"] = (cur.createdAt if cur and cur.createdAt else now_iso())
     merged["updatedAt"] = now_iso()
-    rec = TileRecord(**merged)
-    meta_path_map(map_id, z, x, y).write_text(json.dumps(asdict(rec)))
-    return rec
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO tiles(map_id, z, x, y, status, seed, hash, content_ver, created_at, updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(map_id,z,x,y) DO UPDATE SET
+              status=excluded.status,
+              seed=COALESCE(excluded.seed, tiles.seed),
+              hash=COALESCE(excluded.hash, tiles.hash),
+              content_ver=COALESCE(excluded.content_ver, tiles.content_ver),
+              updated_at=excluded.updated_at
+            """,
+            (
+                map_id, z, x, y,
+                merged.get("status", "EMPTY"),
+                merged.get("seed"),
+                merged.get("hash"),
+                merged.get("contentVer"),
+                merged.get("createdAt"),
+                merged.get("updatedAt"),
+            ),
+        )
+        conn.commit()
+    return TileRecord(**merged)
 
 
 def update_tile_map(map_id: str, z: int, x: int, y: int, patch: Dict) -> TileRecord:
-    cur = get_tile_map(map_id, z, x, y)
-    if not cur:
-        cur = TileRecord(z=z, x=x, y=y, status="EMPTY")
+    ensure_map(map_id)
+    cur = get_tile_map(map_id, z, x, y) or TileRecord(z=z, x=x, y=y, status="EMPTY", contentVer=0, createdAt=now_iso())
     merged = {**asdict(cur), **patch}
-    merged.setdefault("createdAt", cur.createdAt or now_iso())
+    if not merged.get("createdAt"):
+        merged["createdAt"] = cur.createdAt or now_iso()
     merged["updatedAt"] = now_iso()
-    rec = TileRecord(**merged)
-    meta_path_map(map_id, z, x, y).write_text(json.dumps(asdict(rec)))
-    return rec
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO tiles(map_id, z, x, y, status, seed, hash, content_ver, created_at, updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(map_id,z,x,y) DO UPDATE SET
+              status=excluded.status,
+              seed=COALESCE(excluded.seed, tiles.seed),
+              hash=COALESCE(excluded.hash, tiles.hash),
+              content_ver=COALESCE(excluded.content_ver, tiles.content_ver),
+              updated_at=excluded.updated_at
+            """,
+            (
+                map_id, z, x, y,
+                merged.get("status", "EMPTY"),
+                merged.get("seed"),
+                merged.get("hash"),
+                merged.get("contentVer"),
+                merged.get("createdAt"),
+                merged.get("updatedAt"),
+            ),
+        )
+        conn.commit()
+    return TileRecord(**merged)
 
 
 def get_tiles_map(map_id: str, batch: List[Dict]) -> List[TileRecord]:

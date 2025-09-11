@@ -58,7 +58,7 @@ def generate_parent_tile_map(map_id: str, z: int, x: int, y: int) -> Optional[by
     parent_img = canvas.resize((TILE, TILE), Image.LANCZOS)
 
     out = BytesIO()
-    parent_img.save(out, format="WEBP", quality=90)
+    parent_img.save(out, format="PNG", optimize=True)
     data = out.getvalue()
     write_tile_file_map(map_id, z, x, y, data)
 
