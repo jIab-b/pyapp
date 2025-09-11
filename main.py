@@ -25,6 +25,36 @@ from lib.parent_tiles import generate_parent_tile_map, generate_all_parent_tiles
 from lib.queue import enqueue
 from lib.sql import init_db, ensure_map
 
+
+# Best-effort .env autoload: supports lines like `export KEY=value` or `KEY=value`.
+def _autoload_dotenv():
+    try:
+        root = Path(__file__).resolve().parent
+        env_path = root / ".env"
+        if not env_path.exists():
+            return
+        for raw in env_path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            # Do not override already-set environment variables
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        # Non-fatal if .env cannot be parsed; continue with process env
+        pass
+
+
+# Load environment variables early
+_autoload_dotenv()
+
 # Default tile path: allow env override, else resolve relative to the project root.
 # main.py is at project_root/main.py, so parent is the root.
 DEFAULT_TILE_PATH = os.environ.get("DEFAULT_TILE_PATH") or str((Path(__file__).resolve().parent / "public" / "default-tile.webp"))
@@ -126,6 +156,7 @@ async def claim_tile_map(map_id: str, z: int, x: int, y: int, req: Request, back
         raise HTTPException(status_code=400, detail="Only max zoom can be claimed")
     body = await req.json()
     raw_prompt = (body or {}).get("prompt", "").strip()
+    single_only = bool((body or {}).get("singleOnly", False))
 
     # Determine tile and neighbor existence via files (source of truth for content)
     from lib.storage import read_tile_file_map as _read_tile_file_map
@@ -148,7 +179,7 @@ async def claim_tile_map(map_id: str, z: int, x: int, y: int, req: Request, back
         return {"ok": True, "status": "ALREADY_PENDING"}
 
     upsert_tile_map(map_id, z, x, y, {"status": "PENDING"})
-    background.add_task(enqueue, {"map": map_id, "z": z, "x": x, "y": y, "prompt": prompt})
+    background.add_task(enqueue, {"map": map_id, "z": z, "x": x, "y": y, "prompt": prompt, "singleOnly": single_only})
     return {"ok": True, "status": "ENQUEUED"}
 
 
@@ -310,6 +341,7 @@ async def confirm_edit_map(map_id: str, z: int, x: int, y: int, req: Request):
     body = await req.json()
     preview_url = body.get("previewUrl")
     selected_positions = body.get("selectedPositions") or []
+    single_only = bool(body.get("singleOnly") or body.get("applyCenterOnly"))
     if not preview_url or not isinstance(selected_positions, list):
         raise HTTPException(status_code=400, detail="Invalid request")
     # Extract preview id
@@ -325,6 +357,9 @@ async def confirm_edit_map(map_id: str, z: int, x: int, y: int, req: Request):
     raw = p.read_bytes()
     # Prepare a set of selected coords
     selected = {(int(pos["x"]), int(pos["y"])) for pos in selected_positions if "x" in pos and "y" in pos}
+    # If single_only mode, constrain updates strictly to the center tile
+    if single_only:
+        selected = {(x, y)}
 
     with Image.open(BytesIO(raw)).convert("RGBA") as im:
         if im.size != (TILE * 3, TILE * 3):

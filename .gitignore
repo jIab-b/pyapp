@@ -5,4 +5,10 @@ test/
 .temp/
 .meta/
 .debug/
+.download/
+.upload/
+
 venv/
+*.png
+*.jpg
+*.jpeg

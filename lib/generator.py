@@ -16,6 +16,7 @@ from .db import upsert_tile_map, update_tile_map, get_tile_map
 from .hashing import blake2s_hex, hash_tile_payload
 from .parent_tiles import generate_parent_tile_map
 from .sql import get_next_sequence
+from .fal_client import fal_generate_edit, fal_text_to_image
 
  
 
@@ -91,111 +92,11 @@ def _full_prompt(style_name: str, user_prompt: str) -> str:
 
 
 async def _fal_generate_edit(grid_png: bytes, prompt: str) -> Optional[bytes]:
-    """Send the 3x3 grid to fal-ai using a public URL as required by the endpoint.
-    We first upload the PNG to a temporary public host, then call the edit endpoint
-    with image_urls = [public_url]. Falls back to alternative shapes if needed.
-    """
-    api_key = os.environ.get("FAL_API_KEY") or os.environ.get("FAL_KEY")
-    if not api_key:
-        print("[fal-edit] missing FAL_API_KEY", flush=True)
-        return None
-    url = "https://fal.run/fal-ai/nano-banana/edit"
-    headers = {"Authorization": f"Key {api_key}", "Content-Type": "application/json"}
-
-    b64 = base64.b64encode(grid_png).decode()
-
-    async def _upload_public_image(buf: bytes) -> Optional[str]:
-        # Anonymous temp host; replace with your own (S3/CDN) in production.
-        try:
-            async with httpx.AsyncClient(timeout=60) as up:
-                files = {"file": ("grid.png", buf, "image/png")}
-                up_resp = await up.post("https://0x0.st", files=files)
-                if 200 <= up_resp.status_code < 300:
-                    url_text = (await up_resp.aread()).decode(errors="ignore").strip()
-                    if url_text.startswith("http"):
-                        print(f"[upload] public grid url: {url_text}")
-                        # Optionally record to .debug
-                        try:
-                            debug_dir, _ = _debug_dirs()
-                            (debug_dir / f"public-upload-url-{int(time.time())}.txt").write_text(url_text)
-                        except Exception:
-                            pass
-                        return url_text
-                print(f"[upload] failed status={up_resp.status_code} body={up_resp.text[:200]}")
-                return None
-        except Exception as e:
-            print(f"[upload] exception: {e}")
-            return None
-
-    def parse_resp_json(obj: dict) -> Optional[bytes]:
-        # Try several expected shapes
-        if not isinstance(obj, dict):
-            return None
-        if obj.get("image") and isinstance(obj["image"], dict) and obj["image"].get("data"):
-            return base64.b64decode(obj["image"]["data"])  # inline base64 image
-        if obj.get("images") and isinstance(obj["images"], list) and obj["images"]:
-            first = obj["images"][0]
-            if isinstance(first, dict) and first.get("url"):
-                return first["url"]  # return URL sentinel
-        if obj.get("output") and isinstance(obj["output"], list) and obj["output"]:
-            # Some APIs return an output array with URLs
-            first = obj["output"][0]
-            if isinstance(first, dict) and first.get("url"):
-                return first["url"]
-        return None
-
-    public_url = await _upload_public_image(grid_png)
-    if not public_url:
-        print("[fal-edit] could not obtain public URL for grid image")
-        return None
-
-    attempts = [
-        ("shape_urls", {"prompt": prompt, "image_urls": [public_url]}),
-        # Fallback variants
-        ("shape_url_single", {"prompt": prompt, "image_url": public_url}),
-        ("shape_images_base64", {"prompt": prompt, "images": [{"data": b64, "mime_type": "image/png"}]}),
-    ]
-
-    async with httpx.AsyncClient(timeout=120) as client:
-        for shape_name, payload in attempts:
-            start = time.time()
-            resp = await client.post(url, json=payload, headers=headers)
-            elapsed_ms = int((time.time() - start) * 1000)
-            ok = 200 <= resp.status_code < 300
-            print(f"[fal-edit:{shape_name}] status={resp.status_code} elapsed={elapsed_ms}ms payloadKB={len(grid_png)//1024}")
-            if not ok:
-                # Save error body to test/ for diagnostics
-                try:
-                    debug_dir, _ = _debug_dirs()
-                    (debug_dir / f"fal-error-{shape_name}-{int(time.time())}.txt").write_text(
-                        f"status={resp.status_code}\nbody=\n{resp.text[:2000]}\n")
-                except Exception:
-                    pass
-                continue
-            # Try to parse JSON
-            ctype = resp.headers.get("content-type", "")
-            body = await resp.aread()
-            if "application/json" in ctype:
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = None
-                img_or_url = parse_resp_json(data) if isinstance(data, dict) else None
-                if isinstance(img_or_url, (bytes, bytearray)):
-                    return bytes(img_or_url)
-                if isinstance(img_or_url, str):
-                    try:
-                        got = await client.get(img_or_url)
-                        got.raise_for_status()
-                        return got.content
-                    except Exception as e:
-                        print(f"[fal-edit:{shape_name}] failed to fetch url: {e}")
-                        continue
-            else:
-                # Some endpoints return image bytes directly
-                if body:
-                    return body
-        print("[fal-edit] all payload shapes failed")
+    # Backward-compatible wrapper: delegate to centrally-configured fal client
+    try:
+        return await fal_generate_edit(grid_png, prompt)
+    except Exception as e:
+        print(f"[fal-edit] exception: {e}")
         return None
 
 
@@ -259,7 +160,7 @@ async def generate_tile_preview(map_id: str, z: int, x: int, y: int, prompt: str
         return out.getvalue()
 
 
-async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str) -> dict:
+async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str, single_only: bool = False) -> dict:
     if z != ZMAX:
         raise ValueError("Generation only at max zoom")
     # Mark pending
@@ -332,7 +233,7 @@ async def generate_tile(map_id: str, z: int, x: int, y: int, prompt: str) -> dic
     updated_coords.append((x, y))
 
     # Try to write neighbors if empty using the same result grid
-    if result:
+    if result and not single_only:
         try:
             with Image.open(BytesIO(result)).convert("RGBA") as imgrid:
                 grid_w, grid_h = imgrid.size

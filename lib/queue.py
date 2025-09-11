@@ -15,7 +15,13 @@ async def enqueue(payload: JobPayload) -> None:
         return
     RUNNING.add(key)
     try:
-        await generate_tile(map_id, payload["z"], payload["x"], payload["y"], payload["prompt"])
+        await generate_tile(
+            map_id,
+            payload["z"],
+            payload["x"],
+            payload["y"],
+            payload["prompt"],
+            bool(payload.get("singleOnly", False)),
+        )
     finally:
         RUNNING.discard(key)
-

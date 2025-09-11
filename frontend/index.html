@@ -16,6 +16,11 @@
       .panel { position: absolute; top: 10px; left: 10px; background: #fff; padding: 8px 10px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); font-family: system-ui; z-index: 1000; }
       .panel input { width: 240px; }
       .tooltip { font-size: 12px; color: #666; margin-top: 4px; }
+      .row { display:flex; gap:8px; align-items:center; flex-wrap: wrap; margin-top:6px; }
+      .menu { position:absolute; z-index:2000; background:#fff; border:1px solid #ccc; border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,0.15); padding:6px; display:none; min-width: 200px; font-family: system-ui; }
+      .menu button { display:block; width:100%; text-align:left; background:none; border:none; padding:6px 8px; cursor:pointer; border-radius:4px; }
+      .menu button:hover { background:#f2f2f2; }
+      .sel-rect { position:absolute; border:1px dashed #1e90ff; background: rgba(30,144,255,0.15); pointer-events:none; display:none; z-index:1500; }
     </style>
   </head>
   <body>
@@ -28,10 +33,26 @@
       </div>
       <div><strong>Prompt</strong></div>
       <input id="prompt" type="text" placeholder="Describe the tile..." />
-      <button id="claimBtn">Generate</button>
-      <div class="tooltip">Click anywhere to generate. Isolated empty tiles need a prompt; others blend automatically. Drag to pan.</div>
+      <div class="row">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer; user-select:none;">
+          <input type="checkbox" id="singleOnlyToggle" /> Single Tile Only
+        </label>
+      </div>
+      <div class="row">
+        <button id="claimBtn">Generate</button>
+        <button id="selectModeBtn" title="Shift+Drag also works">Select</button>
+        <button id="clearSelectionBtn">Clear</button>
+      </div>
+      <div class="row">
+        <button id="bulkGenPromptBtn" title="Use prompt field above">Generate Selected (prompt)</button>
+        <button id="bulkGenNeighborsBtn" title="Auto-blend using neighbors">Regen Selected (neighbors)</button>
+        <button id="bulkDeleteBtn" style="color:#b00020;">Delete Selected</button>
+      </div>
+      <div class="tooltip">Scroll to zoom. Right‑click a tile for actions. Shift+drag to select an area. Use buttons for bulk actions.</div>
       <div id="pos" class="tooltip"></div>
     </div>
+    <div id="contextMenu" class="menu"></div>
+    <div id="dragSelect" class="sel-rect"></div>
     <script
       src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
       integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
@@ -39,19 +60,26 @@
     ></script>
     <script>
       const ZMAX = 8;
-      const FIXED_ZOOM = ZMAX; // single flat grid, no zooming
+      const FIXED_ZOOM = ZMAX; // reference grid zoom for tile math
+      // Zoom config: default ~30% zoomed out; range ~3x in/out from default
+      const DEFAULT_ZOOM = ZMAX - 0.5; // approx 30% out from previous ZMAX
+      const ZOOM_RANGE = Math.log2(3); // ~1.585
+      const MIN_ZOOM = Math.max(0, DEFAULT_ZOOM - ZOOM_RANGE);
+      const MAX_ZOOM = DEFAULT_ZOOM + ZOOM_RANGE;
       const map = L.map('map', {
         crs: L.CRS.Simple,
-        zoomControl: false,
-        scrollWheelZoom: false,
+        zoomControl: true,
+        scrollWheelZoom: true,
         doubleClickZoom: false,
         boxZoom: false,
-        touchZoom: false,
+        touchZoom: true,
         keyboard: false,
         dragging: true,
-        minZoom: FIXED_ZOOM,
-        maxZoom: FIXED_ZOOM,
-        zoom: FIXED_ZOOM,
+        zoomSnap: 0.25,
+        zoomDelta: 0.25,
+        minZoom: MIN_ZOOM,
+        maxZoom: MAX_ZOOM,
+        zoom: DEFAULT_ZOOM,
       });
       const world = (1 << ZMAX) * 256;
       const sw = map.unproject([0, world], ZMAX);
@@ -60,9 +88,9 @@
       map.setMaxBounds(bounds);
       // Fit to full world at fixed zoom (constrained by min/max zoom)
       map.fitBounds(bounds, { animate: false });
-      // Center the view on the middle of the world at the fixed zoom level
+      // Center the view on the middle of the world at the default zoom level
       const center = map.unproject([world / 2, world / 2], ZMAX);
-      map.setView(center, FIXED_ZOOM);
+      map.setView(center, DEFAULT_ZOOM);
       // Ensure Leaflet computes layout after the page finishes loading
       window.addEventListener('load', () => {
         setTimeout(() => map.invalidateSize(), 0);
@@ -73,11 +101,13 @@
       function tilesUrlFor(mapId) { return `/py/api/tiles/${mapId}/{z}/{x}/{y}?v=${Date.now()}`; }
       const layer = L.tileLayer(tilesUrlFor(currentMapId), {
         tileSize: 256,
-        minZoom: FIXED_ZOOM,
-        maxZoom: FIXED_ZOOM,
+        minZoom: Math.floor(MIN_ZOOM),
+        maxZoom: Math.ceil(MAX_ZOOM),
+        minNativeZoom: ZMAX,
+        maxNativeZoom: ZMAX,
         noWrap: true,
-        updateWhenIdle: false,
-        updateWhenZooming: false,
+        updateWhenIdle: true,
+        updateWhenZooming: true,
         errorTileUrl: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="100%" height="100%" fill="%23ddd"/></svg>'
       });
       layer.addTo(map);
@@ -86,11 +116,14 @@
       layer.on('load', () => { console.log('Tiles loaded / refreshed'); });
 
       let lastTile = null;
+      let currentSelection = null; // {minX,minY,maxX,maxY}
+      let selectMode = false;
       async function claimAt(x, y, prompt) {
+        const singleOnly = !!document.getElementById('singleOnlyToggle').checked;
         const res = await fetch(`/py/api/claim/${currentMapId}/${ZMAX}/${x}/${y}`, {
           method: 'POST',
           headers: { 'Content-Type':'application/json' },
-          body: JSON.stringify({ prompt })
+          body: JSON.stringify({ prompt, singleOnly })
         });
         if (!res.ok) {
           const j = await res.json().catch(()=>({}));
@@ -114,58 +147,7 @@
         setTimeout(check, 1000);
       }
 
-      map.on('click', async (e) => {
-        // On click, show choices based on tile status and neighbor count
-        const p = map.project(e.latlng, FIXED_ZOOM);
-        const x = Math.floor(p.x / 256);
-        const y = Math.floor(p.y / 256);
-        lastTile = { x, y };
-        document.getElementById('pos').textContent = `Tile: ${x}, ${y}`;
-
-        try {
-          const meta = await fetch(`/py/api/meta/${currentMapId}/${ZMAX}/${x}/${y}`).then(r => r.json());
-          // Check orthogonal neighbors
-          const neighCoords = [
-            {dx:0,dy:-1},{dx:0,dy:1},{dx:1,dy:0},{dx:-1,dy:0}
-          ];
-          const neighMetas = await Promise.all(neighCoords.map(c => fetch(`/py/api/meta/${currentMapId}/${ZMAX}/${x+c.dx}/${y+c.dy}`).then(r=>r.json()).catch(()=>({status:'EMPTY'}))));
-          const neighborCount = neighMetas.filter(m => m && m.status && m.status !== 'EMPTY').length;
-
-          if (!meta || !meta.status || meta.status === 'EMPTY') {
-            // Empty tile -> demand a prompt if no neighbors
-            let promptVal = document.getElementById('prompt').value.trim();
-            if (!promptVal && neighborCount === 0) {
-              promptVal = window.prompt('No neighbors exist. Enter a prompt to generate this isolated tile:') || '';
-            }
-            if (!promptVal && neighborCount === 0) { return; }
-            await claimAt(x, y, promptVal || '');
-          } else {
-            // Non-empty tile
-            if (neighborCount > 0) {
-              const neighborsOnly = window.confirm('Regenerate using neighbors only?\nPress OK for neighbors-only, Cancel to add a prompt.');
-              if (neighborsOnly) {
-                await claimAt(x, y, '');
-              } else {
-                let promptVal = document.getElementById('prompt').value.trim();
-                if (!promptVal) {
-                  promptVal = window.prompt('Optional prompt to guide regeneration:') || '';
-                }
-                await claimAt(x, y, promptVal);
-              }
-            } else {
-              // No neighbors → require a prompt
-              let promptVal = document.getElementById('prompt').value.trim();
-              if (!promptVal) {
-                promptVal = window.prompt('No neighbors exist. Enter a prompt to regenerate this tile:') || '';
-              }
-              if (!promptVal) { return; }
-              await claimAt(x, y, promptVal);
-            }
-          }
-        } catch (err) {
-          console.error('Failed to fetch meta or claim tile', err);
-        }
-      });
+      // Left-click now only drags the map; no action bound.
 
       document.getElementById('claimBtn').addEventListener('click', async () => {
         const prompt = document.getElementById('prompt').value.trim();
@@ -202,6 +184,162 @@
           await refreshMaps();
           layer.setUrl(tilesUrlFor(currentMapId));
         } catch (e) { alert('Failed to create map'); }
+      });
+
+      // Context menu (right-click) for per-tile actions
+      const ctxMenu = document.getElementById('contextMenu');
+      let ctxTile = null;
+      map.getContainer().addEventListener('contextmenu', async (ev) => {
+        ev.preventDefault();
+        // compute tile from mouse position
+        const rect = map.getContainer().getBoundingClientRect();
+        const pt = L.point(ev.clientX - rect.left, ev.clientY - rect.top);
+        const latlng = map.containerPointToLatLng(pt);
+        const proj = map.project(latlng, FIXED_ZOOM);
+        const x = Math.floor(proj.x / 256);
+        const y = Math.floor(proj.y / 256);
+        ctxTile = { x, y };
+        lastTile = { x, y };
+        document.getElementById('pos').textContent = `Tile: ${x}, ${y}`;
+
+        // Build menu
+        const menuHtml = `
+          <button id="ctxRegenNeighbors">Regenerate from surrounding</button>
+          <button id="ctxGenPrompt">Generate from prompt…</button>
+          <button id="ctxDelete" style="color:#b00020;">Delete this tile</button>
+        `;
+        ctxMenu.innerHTML = menuHtml;
+        ctxMenu.style.display = 'block';
+        ctxMenu.style.left = `${ev.clientX}px`;
+        ctxMenu.style.top = `${ev.clientY}px`;
+
+        const hide = () => { ctxMenu.style.display = 'none'; };
+        const btnRegen = document.getElementById('ctxRegenNeighbors');
+        const btnPrompt = document.getElementById('ctxGenPrompt');
+        const btnDelete = document.getElementById('ctxDelete');
+        btnRegen.addEventListener('click', async (e) => { e.stopPropagation(); hide(); await claimAt(x, y, ''); }, { once:true });
+        btnPrompt.addEventListener('click', async (e) => {
+          e.stopPropagation(); hide();
+          let promptVal = document.getElementById('prompt').value.trim();
+          if (!promptVal) { promptVal = window.prompt('Enter prompt for this tile:') || ''; }
+          if (!promptVal) return; await claimAt(x, y, promptVal);
+        }, { once:true });
+        btnDelete.addEventListener('click', async (e) => {
+          e.stopPropagation(); hide();
+          try {
+            await fetch(`/py/api/delete/${currentMapId}/${ZMAX}/${x}/${y}`, { method:'DELETE' });
+            const ts = Date.now(); layer.setUrl(`/py/api/tiles/${currentMapId}/{z}/{x}/{y}?v=${ts}`);
+          } catch (e2) { console.warn('Delete failed', e2); }
+        }, { once:true });
+
+        // Hide on clicking elsewhere
+        setTimeout(() => {
+          const off = () => { ctxMenu.style.display = 'none'; document.removeEventListener('click', off); };
+          document.addEventListener('click', off, { once:true });
+        }, 0);
+      });
+
+      // Drag selection (Shift+drag or Select mode)
+      const dragSel = document.getElementById('dragSelect');
+      let dragStart = null;
+      function tilesForLatLngBounds(a, b) {
+        const p1 = map.project(a, FIXED_ZOOM); const p2 = map.project(b, FIXED_ZOOM);
+        const minX = Math.floor(Math.min(p1.x, p2.x) / 256);
+        const maxX = Math.floor(Math.max(p1.x, p2.x) / 256);
+        const minY = Math.floor(Math.min(p1.y, p2.y) / 256);
+        const maxY = Math.floor(Math.max(p1.y, p2.y) / 256);
+        return { minX, minY, maxX, maxY };
+      }
+      function updateDragRect(aPt, bPt) {
+        const left = Math.min(aPt.x, bPt.x), top = Math.min(aPt.y, bPt.y);
+        const width = Math.abs(aPt.x - bPt.x), height = Math.abs(aPt.y - bPt.y);
+        const contRect = map.getContainer().getBoundingClientRect();
+        dragSel.style.display = 'block';
+        dragSel.style.left = `${contRect.left + left}px`;
+        dragSel.style.top = `${contRect.top + top}px`;
+        dragSel.style.width = `${width}px`;
+        dragSel.style.height = `${height}px`;
+      }
+      map.on('mousedown', (e) => {
+        const ev = e.originalEvent;
+        if (!(ev.shiftKey || selectMode)) return;
+        ev.preventDefault();
+        map.dragging.disable();
+        const startPt = map.latLngToContainerPoint(e.latlng);
+        dragStart = { latlng: e.latlng, pt: startPt };
+        const onMove = (me) => {
+          const mlatlng = me.latlng || map.containerPointToLatLng(map.mouseEventToContainerPoint(me.originalEvent));
+          const mpt = map.latLngToContainerPoint(mlatlng);
+          updateDragRect(dragStart.pt, mpt);
+        };
+        const onUp = (ue) => {
+          document.removeEventListener('mouseup', onUp);
+          map.off('mousemove', onMove);
+          map.dragging.enable();
+          let endLatLng;
+          if (ue && ue.latlng) {
+            endLatLng = ue.latlng;
+          } else if (ue && ue.clientX != null) {
+            const contRect = map.getContainer().getBoundingClientRect();
+            const cpt = L.point(ue.clientX - contRect.left, ue.clientY - contRect.top);
+            endLatLng = map.containerPointToLatLng(cpt);
+          } else {
+            endLatLng = dragStart.latlng;
+          }
+          const endPt = map.latLngToContainerPoint(endLatLng);
+          updateDragRect(dragStart.pt, endPt);
+          const sel = tilesForLatLngBounds(dragStart.latlng, endLatLng);
+          currentSelection = sel;
+          dragSel.style.display = 'none';
+          const count = (sel.maxX - sel.minX + 1) * (sel.maxY - sel.minY + 1);
+          document.getElementById('pos').textContent = `Selected ${count} tiles: [${sel.minX},${sel.minY}] → [${sel.maxX},${sel.maxY}]`;
+          dragStart = null;
+        };
+        map.on('mousemove', onMove);
+        document.addEventListener('mouseup', onUp, { once:true });
+      });
+
+      // Panel buttons
+      document.getElementById('selectModeBtn').addEventListener('click', () => {
+        selectMode = !selectMode;
+        document.getElementById('selectModeBtn').textContent = selectMode ? 'Selecting…' : 'Select';
+      });
+      document.getElementById('clearSelectionBtn').addEventListener('click', () => {
+        currentSelection = null; document.getElementById('pos').textContent = '';
+      });
+
+      async function bulkForEachSelected(fn) {
+        if (!currentSelection) { alert('No selection. Shift+drag or click Select.'); return; }
+        const { minX, minY, maxX, maxY } = currentSelection;
+        const ops = [];
+        for (let x = minX; x <= maxX; x++) {
+          for (let y = minY; y <= maxY; y++) {
+            ops.push(fn(x, y));
+          }
+        }
+        await Promise.allSettled(ops);
+        const ts = Date.now(); layer.setUrl(`/py/api/tiles/${currentMapId}/{z}/{x}/{y}?v=${ts}`);
+      }
+
+      document.getElementById('bulkGenPromptBtn').addEventListener('click', async () => {
+        const promptVal = document.getElementById('prompt').value.trim();
+        if (!promptVal) { alert('Enter a prompt to generate selected tiles.'); return; }
+        await bulkForEachSelected((x,y) => claimAt(x, y, promptVal));
+      });
+      document.getElementById('bulkGenNeighborsBtn').addEventListener('click', async () => {
+        await bulkForEachSelected((x,y) => claimAt(x, y, ''));
+      });
+      document.getElementById('bulkDeleteBtn').addEventListener('click', async () => {
+        const ok = confirm('Delete all tiles in the selected area?');
+        if (!ok) return;
+        await bulkForEachSelected((x,y) => fetch(`/py/api/delete/${currentMapId}/${ZMAX}/${x}/${y}`, { method:'DELETE' }));
+      });
+
+      // Restore toggle from localStorage
+      const singleOnlyEl = document.getElementById('singleOnlyToggle');
+      singleOnlyEl.checked = localStorage.getItem('singleOnly') === '1';
+      singleOnlyEl.addEventListener('change', () => {
+        localStorage.setItem('singleOnly', singleOnlyEl.checked ? '1' : '0');
       });
 
       // Initial load
